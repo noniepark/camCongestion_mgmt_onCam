@@ -1,0 +1,399 @@
+Below is a compact pseudo code summary for the 1 Hz state classifier using the already-smoothed TxQ signals.
+
+It assumes:
+
+raw TxQ sampling remains at 10 Hz
+rolling quantile windows are updated continuously at 10 Hz
+classification runs at 1 Hz
+output states are only:
+S0
+S1B
+S1A
+S1C
+S2
+S3
+S4
+
+And S5 is kept out of the decision mechanism.
+
+1. Input signals at each 1 Hz decision tick
+
+At every 1-second tick, read the latest already-computed TxQ-side signals:
+
+P       = RQ0.9_10sec          # orange
+Q50_20  = RQ0.5_20sec          # purple
+Q10_20  = RQ0.1_20sec          # pink
+Q50_3   = RQ0.5_3sec           # blue
+Q10_3   = RQ0.1_3sec           # green
+A       = TxQ_LastZeroHit      # red
+
+All quantile values are in KB here for easier threshold comparison.
+
+2. Derived ratios
+if P >= 10:
+    C1 = Q50_3 / P
+    L1 = Q50_20 / P
+else:
+    C1 = INVALID
+    L1 = INVALID
+
+if Q50_3 >= 10:
+    C2 = Q10_3 / Q50_3
+else:
+    C2 = INVALID
+
+if Q50_20 >= 10:
+    L2 = Q10_20 / Q50_20
+else:
+    L2 = INVALID
+3. Runtime helper variables
+
+Because classification is done at 1 Hz, the event counters are simple.
+
+recent_s4_timer      # countdown timer in 1 Hz ticks
+s3_candidate_ticks   # number of consecutive 1 Hz ticks satisfying S3-candidate condition
+previous_state
+current_state
+
+Recommended initial values:
+
+SHORT_EVENT_LIMIT_TICKS = 2     # S3 may last up to 2 seconds
+RECENT_S4_HOLDOFF_TICKS = 2     # block S3 for 2 seconds after S4
+4. Helper functions
+
+Use small helper checks to keep the logic readable.
+
+4.1 Safe ratio tests
+is_valid(x):
+    return x is not INVALID
+4.2 Near-zero checks
+
+These are qualitative helpers for S0 and S1B.
+
+green_near_zero = (Q10_3 < 10)
+pink_near_zero  = (Q10_20 < 10)
+
+You can tune the near-zero threshold later.
+
+5. Update timers before classification
+
+At each 1 Hz tick:
+
+if recent_s4_timer > 0:
+    recent_s4_timer -= 1
+6. Build S3-candidate condition
+
+This is only the candidate condition, not the final S3 state.
+
+s3_candidate_now =
+    (P >= 110) and
+    (A <= 20) and
+    is_valid(C1) and (C1 >= 0.75) and
+    is_valid(C2) and (C2 >= 0.70) and
+    is_valid(L1) and (L1 < 0.50) and
+    (recent_s4_timer == 0)
+
+Update its run length:
+
+if s3_candidate_now:
+    s3_candidate_ticks += 1
+else:
+    s3_candidate_ticks = 0
+
+Then define:
+
+short_event =
+    (s3_candidate_ticks >= 1) and
+    (s3_candidate_ticks <= SHORT_EVENT_LIMIT_TICKS)
+
+Since the classifier runs at 1 Hz, this means:
+
+1 tick = 1 second
+2 ticks = 2 seconds
+7. State classification order
+
+The order matters.
+
+Use this priority:
+
+S4
+S3
+S2
+S1C
+S1B
+S1A
+S0
+fallback
+
+This order prevents weaker states from hiding stronger ones.
+
+8. Pseudo code for classification
+function classify_state(P, A, Q50_20, Q10_20, Q50_3, Q10_3,
+                        C1, C2, L1, L2,
+                        short_event, recent_s4_timer):
+
+    # -------------------------------------------------
+    # S4 : Sustained congestion / unstable
+    # -------------------------------------------------
+    if (
+        P >= 110 and
+        A >= 60 and
+        is_valid(C1) and C1 >= 0.70 and
+        is_valid(L1) and L1 >= 0.40 and
+        (
+            (is_valid(C2) and C2 >= 0.50) or
+            (is_valid(L2) and L2 >= 0.45)
+        )
+    ):
+        return S4
+
+
+    # -------------------------------------------------
+    # S3 : Short transient stall / jitter
+    # -------------------------------------------------
+    if (
+        short_event and
+        recent_s4_timer == 0 and
+        P >= 110 and
+        A <= 20 and
+        is_valid(C1) and C1 >= 0.75 and
+        is_valid(C2) and C2 >= 0.70 and
+        is_valid(L1) and L1 < 0.50
+    ):
+        return S3
+
+
+    # -------------------------------------------------
+    # S2 : Narrow-margin smooth
+    # -------------------------------------------------
+    if (
+        60 <= P and P < 110 and
+        is_valid(C1) and C1 >= 0.50 and
+        is_valid(C2) and C2 >= 0.30 and
+        (
+            (is_valid(L1) and L1 >= 0.20) or
+            (A >= 20)
+        )
+    ):
+        return S2
+
+
+    # -------------------------------------------------
+    # S1C : Buffered smooth / persistent low-roof queue
+    # -------------------------------------------------
+    if (
+        20 <= P and P < 60 and
+        A >= 400 and
+        is_valid(C1) and C1 >= 0.80 and
+        is_valid(C2) and C2 >= 0.60 and
+        is_valid(L1) and L1 >= 0.80 and
+        is_valid(L2) and L2 >= 0.50
+    ):
+        return S1C
+
+
+    # -------------------------------------------------
+    # S1B : Spike-only smooth
+    # -------------------------------------------------
+    if (
+        P >= 60 and
+        A <= 5 and
+        green_near_zero and
+        pink_near_zero and
+        (
+            (not is_valid(C1)) or (C1 < 0.40)
+        ) and
+        (
+            (not is_valid(C2)) or (C2 < 0.15)
+        ) and
+        (
+            (not is_valid(L1)) or (L1 < 0.25)
+        ) and
+        (
+            (not is_valid(L2)) or (L2 < 0.10)
+        )
+    ):
+        return S1B
+
+
+    # -------------------------------------------------
+    # S1A : Elastic smooth
+    # -------------------------------------------------
+    if (
+        20 <= P and P < 60 and
+        A <= 20 and
+        (
+            (not is_valid(C1)) or (0.30 <= C1 and C1 < 0.60)
+        ) and
+        (
+            (not is_valid(C2)) or (C2 < 0.50)
+        ) and
+        (
+            (not is_valid(L1)) or (L1 < 0.50)
+        ) and
+        (
+            (not is_valid(L2)) or (L2 < 0.20)
+        )
+    ):
+        return S1A
+
+
+    # -------------------------------------------------
+    # S0 : Free / no back pressure
+    # -------------------------------------------------
+    if (
+        P < 20 and
+        A <= 5 and
+        green_near_zero and
+        pink_near_zero
+    ):
+        return S0
+
+
+    # -------------------------------------------------
+    # fallback
+    # -------------------------------------------------
+    return previous_state
+9. Post-classification timer update
+
+After current_state is determined:
+
+if current_state == S4 and previous_state != S4:
+    recent_s4_timer = RECENT_S4_HOLDOFF_TICKS
+
+Then:
+
+previous_state = current_state
+
+That is all you need for recent_s4.
+
+10. Full 1 Hz loop pseudo code
+
+Here is the whole flow in one place.
+
+initialize:
+    previous_state      = S0
+    current_state       = S0
+    recent_s4_timer     = 0
+    s3_candidate_ticks  = 0
+
+every 100 ms:
+    acquire raw TxQ sample
+    update rolling quantile windows
+    update TxQ_LastZeroHit
+
+every 1 second:
+    read latest smoothed TxQ values:
+        P, Q50_20, Q10_20, Q50_3, Q10_3, A
+
+    compute ratios:
+        C1, C2, L1, L2
+
+    if recent_s4_timer > 0:
+        recent_s4_timer -= 1
+
+    s3_candidate_now =
+        (P >= 110) and
+        (A <= 20) and
+        valid(C1) and (C1 >= 0.75) and
+        valid(C2) and (C2 >= 0.70) and
+        valid(L1) and (L1 < 0.50) and
+        (recent_s4_timer == 0)
+
+    if s3_candidate_now:
+        s3_candidate_ticks += 1
+    else:
+        s3_candidate_ticks = 0
+
+    short_event =
+        (s3_candidate_ticks >= 1) and
+        (s3_candidate_ticks <= 2)
+
+    current_state = classify_state(
+        P, A, Q50_20, Q10_20, Q50_3, Q10_3,
+        C1, C2, L1, L2,
+        short_event, recent_s4_timer
+    )
+
+    if current_state == S4 and previous_state != S4:
+        recent_s4_timer = 2
+
+    previous_state = current_state
+
+    output current_state for bitrate controller
+11. Design notes
+Why fallback to previous_state
+
+This helps avoid weird holes when the current point does not fit any state cleanly.
+
+For the first pilot system, this is usually better than forcing an artificial “unknown” state.
+
+Later, you may decide to add:
+
+S_UNKNOWN
+or some hysteresis / dwell logic
+
+But for now, return previous_state is a practical choice.
+
+Why S0 is near the bottom
+
+Because S0 is weak and broad.
+If you test it too early, it may swallow more informative states.
+
+Why S1B is before S1A
+
+Because a high spike with zero floor should be recognized as spike-only smooth before it can be mistaken as generic elastic smooth.
+
+12. Recommended threshold summary
+
+Use these initial thresholds:
+
+S0:
+    P < 20
+    A <= 5
+
+S1B:
+    P >= 60
+    A <= 5
+    C1 < 0.40
+    C2 < 0.15
+    L1 < 0.25
+    L2 < 0.10
+
+S1A:
+    20 <= P < 60
+    A <= 20
+    0.30 <= C1 < 0.60
+    C2 < 0.50
+    L1 < 0.50
+    L2 < 0.20
+
+S1C:
+    20 <= P < 60
+    A >= 400
+    C1 >= 0.80
+    C2 >= 0.60
+    L1 >= 0.80
+    L2 >= 0.50
+
+S2:
+    60 <= P < 110
+    C1 >= 0.50
+    C2 >= 0.30
+    L1 >= 0.20 OR A >= 20
+
+S3:
+    P >= 110
+    A <= 20
+    C1 >= 0.75
+    C2 >= 0.70
+    L1 < 0.50
+    short_event == true
+    recent_s4_timer == 0
+
+S4:
+    P >= 110
+    A >= 60
+    C1 >= 0.70
+    L1 >= 0.40
+    C2 >= 0.50 OR L2 >= 0.45
